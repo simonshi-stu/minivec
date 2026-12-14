@@ -11,12 +11,9 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from .collection import Collection, validate_collection_name
+from .collection import CONFIG_FILENAME, Collection, validate_collection_name
 
-__all__ = ["Database"]
-
-#: Name of the per-collection configuration file inside a collection directory.
-CONFIG_FILENAME = "config.json"
+__all__ = ["Database", "CONFIG_FILENAME"]
 
 
 class Database:

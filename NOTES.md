@@ -371,3 +371,125 @@
   检索与参数忽略、`train` 迁移与显式样本、CRUD + 过滤 + upsert + 删除、`include_vectors`、
   元数据深拷贝、非 IVF-PQ 的 `train` 空操作、`Database` 集成、`ip` 度量被拒）。
 - `tests/check_m4.py`：手动跑的大规模召回/内存脚本（文件名不以 `test_` 开头）。
+
+## M5（wal / snapshot / 集合落盘 / server / cli）
+
+### storage/wal.py
+
+- **记录格式**：严格按规格——`| length uint32 | crc32 uint32 | payload |`，小端，
+  `crc32 = zlib.crc32(payload)`。隐藏测试如果自己拆二进制应该能对上。
+- **负载内部格式**（规格允许自定义）：`| header_len uint32 | header JSON | 向量字节 |`。
+  `header = {"seq": int, "op": {...不含 vectors...}, "vectors": {"shape": [...],
+  "dtype": "float32"}}`，向量部分是 `"<f4"` 原始字节。`float32` 无损往返，其余字段走
+  JSON（`numpy` 标量/数组由 `default=` 兜底转成 Python 类型，别的类型抛 `ValueError`）。
+  `replay()` 出来的 `op["vectors"]` 是 `np.ndarray(float32)`（不是 list）。
+- **序号**：存在 payload 的 `header["seq"]` 里，`append` 返回 `last_seq + 1`。
+  `reset()` 只把文件截成 0 字节，不动内存里的计数，所以序号继续递增。
+- **不开长期文件句柄**：每次 `append` / `reset` / `truncate_corrupt_tail` 现开现关。
+  这样 Windows 上文件不会被占用（测试里可以随便截断、删除、复制 wal.log），
+  `replay()` 也总是重新打开文件、能看到最新的文件内容。
+- **外部修改的自愈**：`append` 前用一次 `stat` 比较文件大小和自己记录的 `_size`，不一致就
+  重新扫一遍文件（必要时截掉残尾）。因此"另一个 `WriteAheadLog` 对象写了记录"或"测试把
+  wal.log 截断了"之后继续 `append` 也不会写出坏记录；序号只会变大不会复用（可能跳号）。
+- **`replay(after_seq=0)`**：只是普通函数返回一个生成器；遇到长度不完整、CRC 不符、payload
+  解不开都直接停止，不抛异常。`after_seq` 是"严格大于"。
+- **`truncate_corrupt_tail()`**：返回丢弃的字节数；打开已有文件时构造函数自动调一次。
+- **`advance_to(seq)`**（规格外的补充方法）：把内存计数器抬到至少 `seq`。`Collection.open`
+  用它避免"快照已覆盖到 wal_seq=5，但 WAL 被 reset 后从 1 重新开始编号"导致的新记录被跳过。
+- 不校验 `op["op"]` 的取值是否属于 add/upsert/delete——规格那句是描述集合层会写什么，不
+  像校验要求；宽容处理能保证任意字典都能往返。
+- `close()` 只把日志标记为关闭（不持有句柄），之后 `append` / `reset` /
+  `truncate_corrupt_tail` 抛 `ValueError`；`replay` 仍可读。
+
+### storage/snapshot.py
+
+- 文件名固定：`snapshot.npz`、`snapshot.json`（规格 5.13 的目录布局）。
+- **读写 npz 不用 `np.savez`**：自己用 `zipfile` + `np.lib.format.write_array` 写/读，
+  这样任意键名（含 `:`、`.`）都安全，且禁止 object dtype（不允许 pickle）。
+- `_atomic_write(path, data)`：写 `path + ".tmp"` → `flush` + `fsync` → `os.replace`，
+  另外尽力 fsync 目录（Windows 上打不开目录就跳过）。
+- **跨两个文件的原子性**：`snapshot.json` 是提交点，里面额外写一个
+  `__minivec_npz_sha256__` 字段记录 npz 的 SHA-256；写新快照前，把当前已提交的 npz 备份成
+  `snapshot.npz.prev`，然后先替换 npz 再替换 json，提交成功后删掉备份。
+  读取时若 json 里的 SHA 和磁盘上的 npz 不符（说明"npz 换了、json 还没换"就崩了），就回退
+  到 `snapshot.npz.prev`——于是任何时刻崩溃，`load_snapshot` 拿到的都是"完整旧快照"或
+  "完整新快照"。`load_snapshot` 返回的 `meta` 会剔掉这个内部字段，调用方看到的 meta 与
+  `save_snapshot` 传入的完全一致；但直接读 `snapshot.json` 会看到这个额外键。
+- `load_snapshot` 会清理目录里所有 `*.tmp` 残留；没有 `snapshot.json` 返回 `None`；
+  json 损坏、npz 缺失/不匹配且无可用备份也返回 `None`（视为"没有可用快照"）。
+- `save_snapshot` 不强制 `meta` 里必须有 `wal_seq`（规格那是给集合层的要求，快照层宽容）。
+
+### Collection 落盘
+
+- **惰性创建**：`Collection(name, dim, path=...)` 本身不碰磁盘；第一次写入（或 `flush` /
+  `close`）才建目录、写 `config.json`、开 `wal.log`。这样"创建了但没用过的集合"不会出现在
+  `Database.list_collections()` 里（M2 的 `test_database_with_path_creates_dir` 依赖这点），
+  而 `close()` 会写快照，所以用过或关过的集合都能恢复。
+- `config.json`：`{"version", "name", "dim", "metric", "index_type", "index_params"}`，
+  内容不变时不重写（省 fsync）。
+- **写路径**：`add` / `upsert` / `delete` 先做校验 → `_log_operation`（fsync 的 WAL 追加）
+  → `_apply`（改内存）。集合层 `_apply` 同时也是 WAL 重放的唯一入口（规格 5.13）。
+- **快照内容**：npz 里放 `index:<state_dict 键>`（主索引的完整 `state_dict`）、
+  `buffer:<state_dict 键>`（IVF-PQ 训练前的暴力缓冲区，仅未训练时存在）、
+  `records.ids`（字符串 id，`<U` 数组）、`records.internal`（int64）、
+  `records.vectors`（float32，给 `include_vectors` 用）、`records.next_id`；
+  json 里放名字/维度/度量/索引类型与参数、`records.metadata`（`{内部 id: 元数据|None}`）、
+  `wal_seq`。
+- **`flush()`**：写快照（`wal_seq` = 当前 WAL 的 `last_seq`）→ `wal.reset()`。
+  **`close()`**：`flush()` + 关闭 WAL + 标记关闭；重复 `close` 无害；关闭后再写抛
+  `ValueError`（内存集合不受影响）。
+- **`open(path)`**：读 `config.json`（缺失抛 `FileNotFoundError`，缺 `name`/`dim` 抛
+  `ValueError`）→ 用同一套构造参数建集合 → `load_snapshot` → 恢复记录表与索引
+  （IVF-PQ 未训练时用 `buffer:` 重建缓冲区，训练过则丢弃缓冲区）→ `wal.advance_to(wal_seq)`
+  → 重放 `seq > wal_seq` 的记录。重放中若某条记录 `_apply` 抛 `ValueError`（说明尾部不是合法
+  的延续）就停止，此时状态正好是某个完整操作前缀。
+- 元数据在内存里不重新 deepcopy（从 JSON 解析出来的本来就是新对象）；返回给调用方时仍
+  deepcopy。
+- `_next_id` 取 `max(快照里的, 现存内部 id 最大值 + 1)`，保证重开后内部 id 继续单调递增、
+  不复用。
+
+### server/
+
+- `RWLock`：`threading.Condition` 实现，`_waiting_writers` 计数实现写者优先——有写者等待时
+  新读者排队。`read()` / `write()` 都是 `@contextmanager`，不可重入（规格没要求可重入）。
+- `app.create_app`：内部建 `Database`（`db_path` 可为 `None`）、一把全局 `RWLock` 保护
+  集合注册表、每个集合一把属于自己的 `RWLock`（`dict` + 一把普通 lock 保护）。用
+  lifespan 在关闭时 `Database.close()`。所有端点都写成同步 `def`，让 FastAPI 丢到线程池里
+  跑，8 线程并发时不会阻塞事件循环。
+- 锁顺序：**注册表锁 → 集合锁，且同一把锁绝不嵌套获取**（`RWLock` 不可重入；早期版本在
+  `GET /collections/{name}` 里"读锁里再取读锁"、`DELETE` 里"写锁里再取读锁"会死锁，已修）。
+  `collection_and_lock()` 只取一次注册表读锁；`create_collection` / `drop_collection` 直接
+  在已持有的注册表写锁里操作，不再进 `collection_and_lock`。`query` / `get` /
+  `GET info` 走读锁，其余走写锁。
+- 错误映射用 `app.exception_handler(ValueError / KeyError / RuntimeError)` → 400 / 404 /
+  409，响应体 `{"error": msg}`（`KeyError` 去掉自带的引号）。FastAPI 自己的
+  `RequestValidationError` 有单独处理器，所以缺字段仍然是 422（规格允许 400 或 422）。
+- `POST .../train` 的请求体可以是空、`{}` 或 `{"sample": [[...]]}`。
+- `query` 的 `vectors` 既接受 `list[list[float]]` 也接受单条 `list[float]`；空列表返回
+  `{"results": []}`。未知的 `params` 键导致的 `TypeError` 转成 `ValueError`（400）。
+- `schemas.py` 里除规格点名的模型外，额外加了 `UpsertRequest`、`GetRequest`、
+  `TrainRequest`、`GetResponse`、`CollectionsResponse`、`CountResponse`、`DeleteResponse`、
+  `StatusResponse`，方便 endpoint 声明 `response_model`。
+
+### cli.py
+
+- `main(argv=None) -> int`，`argparse` 子命令 `serve` / `info` / `bench`。没有子命令时打印
+  帮助并返回 2（不抛 `SystemExit`）。
+- `info` 只读：`Database(path)` 打开后不 `close()`，避免"看一眼就写快照"；输出
+  `{"collections": [info, ...]}` 的 JSON（名字、条数等都在里面）。目录不存在时输出空列表。
+- `bench` 现在只做参数解析并尝试 `from .bench.run import run_benchmark`，M6 才会真正实现；
+  模块不存在时打印一行提示并返回 1。
+
+### 测试
+
+- `tests/test_m5_extras.py`：WAL（往返/向量与元数据无损、序号递增、重开续号、`reset` 续号、
+  CRC 不符与残尾停止、`truncate_corrupt_tail` 返回值、任意字节截断扫描、外部截断后继续
+  追加、两个对象写同一文件）；快照（往返、缺目录返回 None、tmp 残留清理、两次替换分别在
+  中途崩溃都保住旧快照、meta 不可序列化报错）；集合（内存集合不落盘、目录布局、`close` 后
+  重开、不 flush 崩溃恢复、多次 flush 不重复、重开序号不复用、内部 id 单调、任意字节截断后
+  状态等于某个前缀、三种索引的空集合重开、HNSW / IVF-PQ（训练前后）重开、中文 id 与元数据、
+  关闭后写入报错）；`Database` 多集合重开与 drop；`RWLock`（读者并发、写者优先）；
+  HTTP（全部端点与错误码、404/400/409、IVF-PQ 训练端点、8 线程并发读写、跨 app 落盘恢复）；
+  CLI（`info` 输出、无子命令退出码、`bench` 接线）。
+- 运行结果：`python -m pytest -q` 全绿（263 个用例）。
+
