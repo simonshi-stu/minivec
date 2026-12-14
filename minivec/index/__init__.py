@@ -1,19 +1,29 @@
 """MiniVec index package.
 
-At milestone M1 only the brute-force :class:`~minivec.index.flat.FlatIndex` is
-available; the factory helpers below will grow with the later milestones.
+Milestone M3 registers the brute-force :class:`~minivec.index.flat.FlatIndex`
+and the graph based :class:`~minivec.index.hnsw.HNSWIndex`.  The inverted-file
+product quantisation index joins the registry in M4.
 """
 
 from __future__ import annotations
 
 from .base import BaseIndex
 from .flat import FlatIndex
+from .hnsw import HNSWIndex
 
-__all__ = ["BaseIndex", "FlatIndex", "index_class", "create_index", "INDEX_REGISTRY"]
+__all__ = [
+    "BaseIndex",
+    "FlatIndex",
+    "HNSWIndex",
+    "index_class",
+    "create_index",
+    "INDEX_REGISTRY",
+]
 
 #: Mapping of index type name to implementing class.
 INDEX_REGISTRY: dict[str, type[BaseIndex]] = {
     "flat": FlatIndex,
+    "hnsw": HNSWIndex,
 }
 
 

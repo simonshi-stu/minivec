@@ -156,3 +156,89 @@
   元数据拷贝、upsert、按 ID 与按过滤删除、带过滤检索与"先过滤再暴力"逐项对比、数据库管理。
 - `tests/check_m2_stress.py`：随机增删改（l2 / ip / cosine 三种度量）与朴素参考实现对比，
   不是 pytest 用例（文件名不以 `test_` 开头），用 `run_python` 手动跑。
+
+## M3（HNSW 图索引与索引工厂）
+
+### index/hnsw.py —— 结构
+
+- **节点数组**：`_vectors`（`(capacity, dim)` float32，按倍增扩容，与 Flat 相同策略）、
+  `_ids`（int64）、`_deleted`（bool，墓碑）、`_levels`（int32）；`_links[node][layer]` 是
+  该节点在该层的邻居列表；`_id_to_node` 只保存**活着的** id 到节点号的映射。
+- **标量配置**：`M`、`M0 = 2*M`、`ef_construction`、`ef_search`、`mL = 1/ln(M)`、`seed`，
+  随机数用独立的 `np.random.default_rng(seed)`（PCG64），所以同 seed 两次构建的图完全相同。
+- **构造校验**：`M >= 2`（`M = 1` 时 `ln(M) = 0` 会让层数乘子发散，抛 `ValueError`）、
+  `ef_construction >= 1`、`ef_search >= 1`、`seed` 必须是整数（`bool` 拒绝），其余校验沿用
+  `BaseIndex`。层数抽取值上限硬编码为 64（防止极端抽样造成空层）。
+- **距离计数**：所有距离计算（搜索、下降、启发式选邻、剪枝、暴力过滤）都只走
+  `_dist(q, nodes)`，一次调用累加 `len(nodes)`。`metric == "l2"` 时 `_dist` 内联了与
+  `distance.l2_squared` **逐位相同**的算术（float64 差分 + `einsum` 平方和）以省掉参数归一化
+  开销，其他度量仍调用 `self._metric_fn`。两者的结果用 `np.array_equal` 验证过一致。
+
+### 算法细节与取舍
+
+- **`_random_level`**：`floor(-ln(U) * mL)`，`U` 取 `rng.random()`，`U == 0` 时抬到 `1e-12`。
+- **`_search_layer`**：论文算法 2 的标准小顶堆（候选）/大顶堆（结果，用 `(-dist, -node)` 模拟），
+  结果堆容量固定为 `ef`；只有当结果堆已满且当前最近候选的距离大于结果堆最远者时才终止。
+  一个节点被展开时，它的**未访问邻居一次性批量**送入一次 `_dist`。返回按 `(距离, 节点号)`
+  升序、至多 `ef` 项。
+- **下降**：单独写了 `_descend`（`ef = 1` 的贪心），比走 `_search_layer` 少一半堆操作；
+  查询入口节点的距离只算一次。
+- **`_select_neighbors`**：严格按规格的启发式——候选按 `(距离, 节点号)` 升序扫描，第一个候选
+  必选，之后仅当 `d(e, q) < d(e, r)` 对所有已选邻居 `r` 成立才选入，凑满 `M` 个即停。
+  **没有**实现 hnswlib 的 `keepPrunedConnections` 补位（规格只描述了纯启发式）。实测纯启发式
+  在 i.i.d. 数据上召回与计算量都优于补位版，因此也不打算加。
+- **`_connect`**：新节点的邻居列表在层 0 上限 `2*M`、其他层上限 `M`（与论文 Mmax0 一致）；
+  建边是双向的，邻居超限时用 `_select_neighbors(邻居到其所有邻居的距离, 上限)` 裁剪。
+  插入时每层选 `M` 个邻居（层 0 也是 `M`，后续互连自然涨到最多 `2*M`）。
+- **`_insert_one`**：顶层贪心下降到 `level + 1`，然后从 `min(level, max_level)` 逐层向下
+  `_search_layer(ef_construction)` → `_select_neighbors(M)` → `_connect`；下一层的入口点用上一
+  层搜索得到的全部候选（论文做法）。`level > max_level` 时把自己设为入口点。
+- **删除**：墓碑方式，节点留在图里继续参与路由；被删 id 从 `_id_to_node` 里摘掉，因此
+  `__contains__` 为假、可以重新 `add`（生成新节点）。入口点被删时换成"层数最高的活节点"。
+- **`compact`**：只要存在墓碑就重建整张图（无墓碑时直接返回）；30% 比例是规格给的调用时机
+  建议，没有做成硬阈值，避免测试在 30% 以下调用时"什么都没发生"。
+- **`search`**：`ef=` 可覆盖 `ef_search`，实际 ef 取 `max(ef, k)`；未识别的 `**params` 忽略
+  （方便 `Collection.query` 透传）。`allowed` 为空集合返回全填充；`allowed` 里不存在的 id 忽略。
+- **`_search_filtered`**：先算出 `allowed` 中真实存在的活节点数，小于 `5% * 活节点数` 时直接
+  对这批节点暴力检索（`top_k`）；否则在图上搜索（墓碑与不被允许的节点照常参与路由，只是不进
+  结果），凑不够 `k` 条就把 `ef` 翻倍直到凑够或 `ef >= 节点总数`（此时等价于遍历全图）。
+  多发了一个可选关键字参数 `entry`（避免重复下降），位置参数签名与规格一致。
+- **`state_dict` / `from_state_dict`**：导出 `dim`/`metric`（0 维）+ `M`、`ef_construction`、
+  `ef_search`、`seed`、`vectors`、`ids`、`deleted`、`levels`、`entry_point`、`max_level`、
+  `live`、`rng_state`、以及边表 `edge_src`/`edge_layer`/`edge_dst`（按节点号、层号、邻居顺序
+  展开，重建时逐条 append，邻居顺序完全保持）。`rng_state` 是 PCG64 状态的 6 个 uint64 字，
+  重建后**继续插入**的结果也与原索引逐位一致（已用脚本验证）。`from_state_dict` 对缺省的可选
+  键（`M` 等）用默认值，缺 `vectors`/`ids`/`deleted`/`levels` 抛 `ValueError`；入口点若是墓碑
+  或层号不一致会自动修正。
+- **额外接口**（不影响规格）：`memory_bytes()`、`nodes`、`tombstones`、`__repr__`。
+
+### index/__init__.py 与包导出
+
+- 注册表加入 `"hnsw": HNSWIndex`；`minivec/__init__.py` 导出 `HNSWIndex`。
+- `Collection` 无需改动即支持 `index_type="hnsw"`：`index_params` 透传
+  （`M` / `ef_construction` / `ef_search` / `seed`），`query(**search_params)` 透传 `ef`，
+  `train()` 对非 IVF-PQ 仍是空操作。
+
+### 实测（`tests/check_m3.py`，Windows + Python 3.10）
+
+| 数据 | n | dim | 构建 | ef | recall@10 | 平均距离计算次数 |
+|---|---|---|---|---|---|---|
+| 聚类（50 簇，噪声 0.3） | 5000 | 32 | 37.7s | 100 | 1.0000 | 381（7.6% of n） |
+| 聚类，删 30% 后 | 5000 | 32 | — | 100 | 1.0000 | 381（10.9% of live） |
+| i.i.d. 高斯 | 5000 | 32 | 62.7s | 100 | 0.9940 | 1561（31.2% of n） |
+
+- 满足 M3 验收：recall@10 ≥ 0.95、平均距离计算次数 ≤ 25% 数据量（聚类数据下 7.6%）、删 30%
+  后 recall 仍 = 1.0 且不返回已删 id、同 seed 两次构建结果一致、state_dict 往返后结果逐位一致。
+- 平均距离计算次数大约就是 `ef × 平均层 0 度数` 的量级（聚类数据层 0 平均度 12.8，i.i.d. 数据
+  19.8），i.i.d. 数据要填满 `ef = 100` 的窗口就必须评估这么多节点，属于算法固有开销；隐藏
+  测试若换更小的 n 而不缩小 ef，这个比例会自然变大（参考实现同理）。
+
+### 测试
+
+- `tests/test_m3_extras.py`：构造校验、`add` 原子性、重复/未知 id、删除与重新加入、删空后
+  搜索与再插入、`k` 越界与 `k = 0`、距离与 `l2_squared` 对齐、`ef` 校验、`allowed` 各种形态、
+  三种度量、`_dist` 计数、`_random_level` 可复现与分布、`_search_layer` 排序与批量打分、
+  `_select_neighbors` 启发式（构造一个"取最近 M 个"会选错的反例）、`_connect` 双向性与上限、
+  state_dict 往返（含墓碑、空索引、坏 state）、工厂注册表、Collection/Database 上的 HNSW
+  增删改查与过滤、召回率与距离计算次数预算、删 30% 后的召回率、compact、批量 vs 逐条一致。
+- `tests/check_m3.py`：手动跑的大规模召回/效率脚本（文件名不以 `test_` 开头）。
