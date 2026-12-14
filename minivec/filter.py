@@ -315,6 +315,7 @@ def _compile_field(field: str, cond: object) -> Callable[[dict], bool]:
         checks_t = tuple(checks)
 
         def pred_ops(doc: dict) -> bool:
+            """Check every operator of the field condition (all must hold)."""
             value = _get(doc, field)
             for op, operand in checks_t:
                 if not _compare(op, value, operand):
@@ -324,6 +325,7 @@ def _compile_field(field: str, cond: object) -> Callable[[dict], bool]:
         return pred_ops
 
     def pred_eq(doc: dict) -> bool:
+        """Check an equality (or plain-operand) condition on one field."""
         return _eq(_get(doc, field), cond)
 
     return pred_eq
@@ -356,6 +358,7 @@ def _compile_expr(expr: dict) -> Callable[[dict], bool]:
     parts_t = tuple(parts)
 
     def pred_all(doc: dict) -> bool:
+        """Check every sub-expression of the conjunction."""
         return all(p(doc) for p in parts_t)
 
     return pred_all

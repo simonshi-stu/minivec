@@ -171,6 +171,7 @@ class WriteAheadLog:
     """
 
     def __init__(self, path: str | Path, sync: bool = True) -> None:
+        """Open (or create) the log file (see the class docstring)."""
         if not isinstance(path, (str, Path)) or str(path) == "":
             raise ValueError("path must be a non-empty string or Path")
         self.path: Path = Path(path)

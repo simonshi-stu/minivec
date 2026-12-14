@@ -118,6 +118,7 @@ class Collection:
         index_params: dict | None = None,
         path: str | Path | None = None,
     ) -> None:
+        """Create a collection (see the class docstring)."""
         self.name: str = validate_collection_name(name)
         if isinstance(dim, bool) or not isinstance(dim, (int, np.integer)):
             raise ValueError(f"dim must be an integer, got {dim!r}")

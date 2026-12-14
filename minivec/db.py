@@ -30,6 +30,7 @@ class Database:
     """
 
     def __init__(self, path: str | Path | None = None) -> None:
+        """Open a database directory (see the class docstring)."""
         self._path: Path | None = Path(path) if path is not None else None
         self._collections: dict[str, Collection] = {}
         if self._path is not None:

@@ -93,6 +93,7 @@ class HNSWIndex(BaseIndex):
         ef_search: int = 50,
         seed: int = 0,
     ) -> None:
+        """Create an empty HNSW graph (see the class docstring)."""
         super().__init__(dim, metric)
         self.M: int = _int_param("M", M, 2)
         self.M0: int = 2 * self.M
@@ -229,20 +230,73 @@ class HNSWIndex(BaseIndex):
             A ``float64`` array with one distance per node (empty when ``nodes``
             is empty).
         """
-        arr = np.asarray(nodes, dtype=np.int64).reshape(-1)
+        if isinstance(nodes, np.ndarray):
+            arr = nodes.reshape(-1)
+            if arr.dtype != np.int64:
+                arr = arr.astype(np.int64)
+        else:
+            # ``np.fromiter`` skips the intermediate Python-object array that
+            # ``np.asarray`` builds, which matters for the tiny batches that
+            # dominate graph construction.
+            arr = np.fromiter(nodes, dtype=np.int64)
         if arr.size == 0:
             return np.empty(0, dtype=np.float64)
         if self.metric == "l2":
             # Fast path: identical arithmetic to ``distance.l2_squared``
             # (float64 difference, then sum of squares) without the argument
             # normalisation overhead, which dominates for tiny batches.
-            q64 = np.asarray(q, dtype=np.float64).reshape(self.dim)
-            diff = self._vectors[arr] - q64
+            q64 = q if isinstance(q, np.ndarray) and q.dtype == np.float64 else None
+            if q64 is None:
+                q64 = np.asarray(q, dtype=np.float64)
+            diff = self._vectors[arr] - q64.reshape(self.dim)
             dists = np.einsum("ij,ij->i", diff, diff)
         else:
             dists = self._metric_fn(q, self._vectors[arr])
-        self._count_distance_computations(arr.size)
+        self._count_distance_computations(int(arr.size))
         return np.asarray(dists, dtype=np.float64)
+
+    def _pairwise_nodes(self, nodes: list[int]) -> np.ndarray:
+        """Compute the pairwise distances between graph nodes.
+
+        Neighbour selection of algorithm 4 needs the distance between a
+        candidate and every already selected neighbour.  Computing the whole
+        ``(len(nodes), len(nodes))`` matrix in one go is far cheaper than scoring
+        tiny batches one candidate at a time, because the numpy call overhead
+        dominates for ``dim``-sized batches.  All ``len(nodes) ** 2`` distances
+        are added to the ``distance_computations`` counter.
+
+        Args:
+            nodes: Node indices, all of them valid graph nodes.
+
+        Returns:
+            A symmetric ``float64`` matrix whose ``(i, j)`` entry is the distance
+            between node ``nodes[i]`` and node ``nodes[j]`` according to the
+            index metric; the diagonal is exact zero.
+
+        Raises:
+            ValueError: If ``nodes`` is empty.
+        """
+        if not nodes:
+            raise ValueError("nodes must not be empty")
+        idx = np.asarray(nodes, dtype=np.int64)
+        vectors = np.asarray(self._vectors[idx], dtype=np.float64)
+        count = int(idx.size)
+        self._count_distance_computations(count * count)
+        if self.metric == "ip":
+            return -(vectors @ vectors.T)
+        dots = vectors @ vectors.T
+        if self.metric == "l2":
+            sq = np.einsum("ij,ij->i", vectors, vectors)
+            out = sq[:, None] + sq[None, :] - 2.0 * dots
+            np.maximum(out, 0.0, out=out)
+        else:  # cosine
+            norms = np.linalg.norm(vectors, axis=1)
+            denom = np.outer(norms, norms)
+            sim = np.zeros_like(dots)
+            np.divide(dots, denom, out=sim, where=denom > 0)
+            out = 1.0 - sim
+        np.fill_diagonal(out, 0.0)
+        return out
 
     # ------------------------------------------------------------------
     # graph search primitives
@@ -273,31 +327,39 @@ class HNSWIndex(BaseIndex):
         ef = int(ef)
         if ef < 1:
             ef = 1
-        visited: set[int] = set()
+        n = self._n
+        links_all = self._links
+        heappush = heapq.heappush
+        heappop = heapq.heappop
+        # A bytearray is markedly faster than a set for the very many
+        # "has this node been scored already" probes of a beam search.
+        visited = bytearray(n)
         batch: list[int] = []
         for ep in entry_points:
             node = int(ep)
-            if node < 0 or node >= self._n or node in visited:
+            if node < 0 or node >= n or visited[node]:
                 continue
-            visited.add(node)
+            visited[node] = 1
             batch.append(node)
         if not batch:
             return []
 
         candidates: list[tuple[float, int]] = []
         results: list[tuple[float, int]] = []
-        dists = self._dist(q, np.asarray(batch, dtype=np.int64))
+        dists = self._dist(q, batch)
         for node, dist in zip(batch, dists.tolist()):
-            heapq.heappush(candidates, (dist, node))
-            heapq.heappush(results, (-dist, -node))
-        while len(results) > ef:
-            heapq.heappop(results)
+            heappush(candidates, (dist, node))
+            heappush(results, (-dist, -node))
+        held = len(results)
+        while held > ef:
+            heappop(results)
+            held -= 1
 
         while candidates:
-            c_dist, c_node = heapq.heappop(candidates)
-            if len(results) >= ef and c_dist > -results[0][0]:
+            c_dist, c_node = heappop(candidates)
+            if held >= ef and c_dist > -results[0][0]:
                 break
-            links = self._links[c_node]
+            links = links_all[c_node]
             if layer >= len(links):
                 continue
             neighbour_list = links[layer]
@@ -305,21 +367,23 @@ class HNSWIndex(BaseIndex):
                 continue
             fresh: list[int] = []
             for nb in neighbour_list:
-                node = int(nb)
-                if node not in visited:
-                    visited.add(node)
-                    fresh.append(node)
+                if not visited[nb]:
+                    visited[nb] = 1
+                    fresh.append(nb)
             if not fresh:
                 continue
-            nd = self._dist(q, np.asarray(fresh, dtype=np.int64))
-            worst = -results[0][0]
+            nd = self._dist(q, fresh)
+            worst = -results[0][0] if held >= ef else math.inf
             for node, dist in zip(fresh, nd.tolist()):
-                if len(results) < ef or dist < worst:
-                    heapq.heappush(candidates, (dist, node))
-                    heapq.heappush(results, (-dist, -node))
-                    if len(results) > ef:
-                        heapq.heappop(results)
-                    worst = -results[0][0]
+                if held < ef or dist < worst:
+                    heappush(candidates, (dist, node))
+                    heappush(results, (-dist, -node))
+                    held += 1
+                    if held > ef:
+                        heappop(results)
+                        held -= 1
+                    if held >= ef:
+                        worst = -results[0][0]
 
         out = [(-neg_dist, -neg_node) for neg_dist, neg_node in results]
         out.sort()
@@ -385,20 +449,34 @@ class HNSWIndex(BaseIndex):
             return []
         ordered = [(float(dist), int(node)) for dist, node in candidates]
         ordered.sort()
-        selected: list[int] = []
+        # Drop repeated nodes, keeping the first (closest) occurrence: a node
+        # that is tested twice would be rejected the second time anyway.
+        nodes: list[int] = []
+        query_dists: list[float] = []
+        seen: set[int] = set()
         for dist, node in ordered:
+            if node in seen:
+                continue
+            seen.add(node)
+            nodes.append(node)
+            query_dists.append(dist)
+        if not nodes:
+            return []
+        if max_m == 1 or len(nodes) == 1:
+            return nodes[:max_m]
+        # ``best[i]`` tracks the smallest distance between candidate ``i`` and
+        # the candidates selected so far, so the heuristic test of algorithm 4
+        # ("closer to the query than to every selected neighbour") is a single
+        # comparison against it.
+        pairwise = self._pairwise_nodes(nodes)
+        best = np.full(len(nodes), np.inf, dtype=np.float64)
+        selected: list[int] = []
+        for i, node in enumerate(nodes):
             if len(selected) >= max_m:
                 break
-            if node in selected:
-                continue
-            if not selected:
+            if query_dists[i] < best[i]:
                 selected.append(node)
-                continue
-            to_selected = self._dist(
-                self._vectors[node], np.asarray(selected, dtype=np.int64)
-            )
-            if bool(np.all(dist < to_selected)):
-                selected.append(node)
+                np.minimum(best, pairwise[i], out=best)
         return selected
 
     def _connect(self, node: int, neighbors: list[int], layer: int) -> None:

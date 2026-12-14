@@ -36,6 +36,7 @@ class BaseIndex(ABC):
     """
 
     def __init__(self, dim: int, metric: str = "l2") -> None:
+        """Validate the configuration and reset the counters (see the class docstring)."""
         if isinstance(dim, bool) or not isinstance(dim, (int, np.integer)):
             raise ValueError(f"dim must be an integer, got {dim!r}")
         dim = int(dim)

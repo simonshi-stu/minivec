@@ -35,6 +35,7 @@ class FlatIndex(BaseIndex):
     """
 
     def __init__(self, dim: int, metric: str = "l2") -> None:
+        """Create an empty flat index (see the class docstring)."""
         super().__init__(dim, metric)
         self._capacity: int = 0
         self._size: int = 0

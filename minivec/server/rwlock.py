@@ -31,6 +31,7 @@ class RWLock:
     """
 
     def __init__(self) -> None:
+        """Create an unlocked reader/writer lock."""
         self._cond = threading.Condition(threading.Lock())
         self._readers: int = 0
         self._writer: bool = False

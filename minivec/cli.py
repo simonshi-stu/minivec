@@ -16,7 +16,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 __all__ = ["main", "build_parser"]
 
@@ -122,21 +122,22 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         args: Parsed arguments (``n``, ``dim``, ``index``, ``out``, ...).
 
     Returns:
-        ``0`` on success, ``1`` when the benchmark entry point is unavailable.
+        ``0`` on success, ``1`` when the benchmark rejects its arguments.
     """
+    from .bench.run import run_benchmark
+
     try:
-        from .bench.run import run_benchmark
-    except ImportError as exc:  # pragma: no cover - bench lands in M6
-        print(f"benchmark support is unavailable: {exc}", file=sys.stderr)
+        report = run_benchmark(
+            index_type=args.index,
+            n=int(args.n),
+            dim=int(args.dim),
+            n_queries=int(args.queries),
+            k=int(args.k),
+            seed=int(args.seed),
+        )
+    except ValueError as exc:
+        print(f"benchmark failed: {exc}", file=sys.stderr)
         return 1
-    report = run_benchmark(
-        index_type=args.index,
-        n=int(args.n),
-        dim=int(args.dim),
-        n_queries=int(args.queries),
-        k=int(args.k),
-        seed=int(args.seed),
-    )
     text = json.dumps(report, indent=2, sort_keys=True)
     if args.out:
         out = Path(args.out)
@@ -148,7 +149,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     """Run the command line interface.
 
     Args:
@@ -157,7 +158,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     Returns:
         The process exit code: ``0`` on success, ``2`` when no command was
-        given, ``1`` for an unsupported benchmark.
+        given, ``1`` when ``bench`` rejects its arguments.
     """
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)

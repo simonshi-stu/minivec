@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "minivec"
+version = "0.2.0"
+description = "MiniVec: a small from-scratch vector database with flat, HNSW and IVF-PQ indexes."
+readme = "README.md"
+requires-python = ">=3.10"
+keywords = ["vector-database", "ann", "hnsw", "product-quantization", "similarity-search"]
+classifiers = [
+    "Programming Language :: Python :: 3.10",
+    "Topic :: Database",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = ["numpy"]
+
+[project.optional-dependencies]
+server = ["fastapi", "uvicorn", "pydantic>=2"]
+test = ["pytest", "httpx"]
+dev = ["fastapi", "uvicorn", "pydantic>=2", "pytest", "httpx"]
+
+[project.scripts]
+minivec = "minivec.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["minivec*"]

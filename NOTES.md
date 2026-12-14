@@ -493,3 +493,120 @@
   CLI（`info` 输出、无子命令退出码、`bench` 接线）。
 - 运行结果：`python -m pytest -q` 全绿（263 个用例）。
 
+## M6（bench / cli bench / README / pyproject / 整体整理）
+
+### bench/datasets.py
+
+- `make_clustered(n, dim, n_clusters=50, seed=0)`：簇中心 `rng.standard_normal((n_clusters, dim))`，
+  每个点随机挑一个中心（`rng.integers`，**不做均衡分配**），再加 `N(0, 0.3)` 噪声，返回
+  contiguous 的 `float32`。`n == 0` 返回 `(0, dim)`；`n < n_clusters` 时只有一部分中心被用到，
+  不报错。`n < 0`、`dim <= 0`、`n_clusters <= 0`、`seed < 0`（`default_rng` 不接受负种子）
+  抛 `ValueError`。
+- 同 seed 完全可复现；不同 seed 不同。
+- `ground_truth(base, queries, k, metric)`：`pairwise` + `top_k_batch`，因此与索引层用的是同一
+  套距离算术，flat 索引在同样数据上的召回必然是 1.0（实测就是 `recall == 1.0`，精确浮点相等）。
+  `queries` 允许 `(d,)`（视作一条）；`k` 大于 `len(base)` 时按全局约定填 `-1`；维度不符、
+  `k < 0`、未知 `metric` 抛 `ValueError`。
+
+### bench/metrics.py
+
+- `recall_at_k(pred, truth)`：分母是**列数 k**（"逐行求交集大小除以 k"），交集时两侧都丢掉
+  `-1`，所以两行都带填充时填充**不**算命中（否则 `-1` 会和 `-1` 匹配，虚高召回）。列数/行数
+  为 0 返回 `0.0`；输入不是二维或行数不一致抛 `ValueError`。列数不一致时按 `pred` 的列数
+  作分母，交集按公共部分算（不做截断）。
+- `latency_percentiles(samples)`：输入**秒**、输出**毫秒**，键固定 `p50` / `p95` / `p99`，
+  用 `np.percentile` 的默认线性插值；空输入返回三个 `0.0`；出现 `inf`/`nan` 抛 `ValueError`。
+
+### bench/run.py
+
+- `run_benchmark`：`make_clustered(n + n_queries, dim, seed=seed)`，前 `n` 条入库、其余当查询；
+  度量固定 `"l2"`（规格 5.20）。IVF-PQ 会先 `train(base)`（训练时间算进 `build_seconds`）。
+  检索是**逐条**调用 `index.search`，这样既能拿到每条查询的延迟（`latency_ms`）也能把
+  `distance_computations` 摊到每条查询上：`avg_distance_computations = 检索前 reset_stats 之后
+  的总计数 / n_queries`，`qps = n_queries / 检索循环总墙钟时间`。
+- 返回的字典至少含 `build_seconds`、`recall`、`avg_distance_computations`、`qps`、
+  `latency_ms`，另外附上 `index_type`/`n`/`dim`/`n_queries`/`k`/`metric`/`seed`/
+  `index_params`/`effective_index_params`/`search_params`/`search_seconds`。全部经 `_jsonable`
+  转成纯 Python 类型，`json.dumps` 一定成功（`index_params` 里塞了 numpy 标量也不会炸）。
+- `index_params=None` 且 `index_type == "ivfpq"` 时，规格默认值（`nlist=64, m=8, nbits=8`）需要
+  至少 `max(nlist, 2**nbits) = 256` 条训练样本，因此按数据规模自适应：`m` 取能整除 `dim` 的
+  ≤8 的最大值，`nbits` 取满足 `2**nbits <= n` 的 ≤8 最大值，`nlist = min(64, max(1, n // 2))`。
+  数据足够时（`n >= 256`、`dim % 8 == 0`）结果就是规格默认值。这里同样不会抛
+  "样本太少" 的 `ValueError`。若调用方显式给了 `index_params`，则原样使用（非法就照常报错）。
+- `search_params` 原样透传给 `index.search`（HNSW 的 `ef`，IVF-PQ 的 `nprobe`/`rerank`）；
+  因此 `keep_raw=False` 又要求 `rerank` 时索引抛出的 `ValueError` 会直接冒出来。
+- `sweep(index_type, n, dim, grid, ...)`：数据、真值、索引（含训练）都只建一次；组合顺序是
+  `itertools.product` 按 `grid` 的**插入顺序**（等价于 `product(*grid.values())`）。空 `grid`
+  产出一条 `search_params={}` 的结果。每条结果含 `search_params`、`recall`、
+  `avg_distance_computations`，另附 `qps`/`latency_ms`/`search_seconds`。`grid` 不是 `dict` 或
+  某个值不是可迭代序列（字符串不算）抛 `ValueError`。
+- 规格签名之外的参数（`sweep` 的 `n_queries`/`k`/`index_params`/`seed`）都带默认值，按规格
+  传 4 个位置参数即可。
+- `n_queries == 0`、`k == 0`、`n == 0`、`n == 1` 都不崩：召回按 0.0 或按实际可命中的数量算，
+  `qps` 在总时间非正时取 0.0。
+
+### cli.py 的 bench 命令
+
+- `minivec bench --n --dim --index [--out] [--queries] [--k] [--seed]`：`--queries` 默认 200、
+  `--k` 默认 10、`--seed` 默认 0；`--out` 的父目录不存在会自动建；不给 `--out` 就把 JSON
+  （`indent=2, sort_keys=True`）打到标准输出。
+- 参数被基准拒绝（未知 `--index`、非法 `--n` 等 `ValueError`）时打印一行到 stderr 并返回 1，
+  不再抛栈；`tests/test_m5_extras.py` 里 `bench` 接线用例依然成立（现在走的是正常路径返回 0）。
+
+### pyproject.toml / README.md
+
+- `[project]` 名字 `minivec`、版本 `0.2.0`、`requires-python >= 3.10`、核心依赖只有
+  `numpy`；`fastapi`/`uvicorn`/`pydantic>=2` 放在 `[project.optional-dependencies].server`，
+  `pytest`/`httpx` 放在 `.test`，`.dev` 是两者的合集（规格第 2 节的三组依赖都不算核心）。
+- `[project.scripts]` 里是 `minivec = "minivec.cli:main"`（逐字符匹配规格 5.20）。
+- `[tool.setuptools.packages.find]` 的 `include = ["minivec*"]`，把 `minivec/server`、
+  `minivec/storage`、`minivec/bench` 等子包都收进来。
+- 没有加 `[tool.pytest.ini_options]`，避免影响验收方的 pytest 配置。
+- `README.md` 放在项目根目录，约 7000 字符：三种索引的原理、WAL + 快照的写入/恢复路径、
+  目录布局、HTTP 端点与错误码、CLI 用法，以及一张 `n=5000, dim=32` 的实测表（flat 召回
+  1.000 / 距离计算 5000 次 / QPS 436；hnsw `ef=100` 召回 1.000 / 381 次（7.6% of n）/
+  QPS 367 / 构建 40.0s；ivfpq `nprobe=8` 不重排 0.751、`rerank=4` 时 0.9995，编码占原始向量
+  1/16）。这些数字由 `tools/measure_m6.py` 实跑得到，不是手写估计。
+
+### 整体整理（M6 的"必要的整理"）
+
+- **HNSW 构建提速**（算法与输出语义不变，只是为了 M6 的"构建 5000 条 ≤ 120 秒"留足余量）：
+  1. `_select_neighbors` 不再每评估一个候选就调一次 `_dist`（200 个候选 × 小批量 numpy 调用
+     是 Python 层开销的大头），改成先调 `_pairwise_nodes(nodes)` 一次算出候选之间的
+     `(c, c)` 距离矩阵（`||a||² + ||b||² - 2a·b` 的矩阵乘，对称、对角线强制为 0），再用
+     `best[i] = min_{s ∈ selected} d(i, s)` 做增量最小值：算法 4 的判据
+     "候选到查询比到所有已选邻居都近" 等价于 `d(候选, q) < best[i]`，语义完全一致（用一个
+     naive 版本对 l2/ip/cosine 三种度量各 30 组随机候选做过逐项比对，结果一致）。
+     代价：`_pairwise_nodes` 把 `c²` 次距离计算如实计入 `distance_computations`，所以**构建期**
+     的计数比以前大；检索计数不受影响（验收都是 `reset_stats()` 之后再量检索开销）。README
+     里也写明了这一点。
+  2. `_search_layer`：`visited` 从 `set` 换成按节点数分配的 `bytearray`（大量小整数的成员测试
+     快很多），`heapq.heappush/heappop` 提到局部变量，结果堆大小单独记数避免反复 `len()`；
+     堆的比较、并列处理与原来逐点一致（`worst` 只在 `held >= ef` 时有意义）。
+  3. `_dist`：输入是列表时用 `np.fromiter` 直接构造 `int64` 数组（省掉 `np.asarray` 的中间
+     object 数组），并且已经是 `float64` 的查询向量不再重复转换；l2 仍然走
+     `V[arr] - q` + `np.einsum("ij,ij->i", ...)`，与 `distance.l2_squared` **逐位相同**。
+- 实测效果（5000 条 32 维、M=16、ef_construction=200）：构建 91s → 38~47s；
+  clustered 数据 `ef=100` 时 recall@10 = 1.000、平均距离计算 381 次（7.6% of n）、删除 30% 后
+  召回仍为 1.000、过滤检索无越界 ID；`tests/check_m3.py` 与 `tests/check_m4.py` 的阈值全部满足。
+- 顺手做的清理：删除 `cli.py` 里已无用的 `Sequence` 导入（`main` 的标注改回规格写的
+  `list[str] | None`），`latency_percentiles` 的标注改成规格写的 `list[float]`，
+  `_cmd_bench` 的 docstring 与实际行为对齐；用 `tools/scan_tidy.py` /`tools/scan_imports.py`
+  扫过全包，没有残留调试 `print`、TODO 标记、超长行或未使用的导入。
+
+### 测试
+
+- `tests/test_m6_extras.py`（27 个用例）：`make_clustered` 的形状/dtype/可复现/噪声尺度/边界；
+  `ground_truth` 对三种度量与暴力 `argsort` 逐元素一致、`k` 超长填充、错误输入；
+  `recall_at_k` 的公开样例 0.75、填充忽略、空输入与形状错误；`latency_percentiles` 的单位与
+  键、单样本、空输入；`run_benchmark`（flat 精确且 `avg_distance_computations == n`、hnsw 比
+  flat 便宜且 `ef` 生效、ivfpq 小数据自动缩参数且 `rerank` 提升召回、非法参数、同 seed 可复现、
+  报告可 `json.dumps`）；`sweep`（顺序 = `itertools.product`、只建一次索引（monkeypatch
+  `create_index` 计数为 1）、空 grid、错误 grid）；CLI `bench`（写文件 / 打 stdout / hnsw /
+  未知索引返回 1）；`pyproject.toml` 的入口与无禁用依赖；`README.md` 长度与关键词；
+  bench 模块的 docstring/类型标注检查。
+- 文档/标注补全：给 7 个 `__init__`（`BaseIndex` / `FlatIndex` / `HNSWIndex` / `Collection` /
+  `Database` / `RWLock` / `WriteAheadLog`）和 `filter.py` 里 3 个内部闭包各补一行 docstring，
+  现在 `tools/check_style_all.py` 报 0 个问题（公开函数/类全部有 docstring 与完整标注）。
+- 运行结果：`pytest -q` 全绿，298 个用例，约 110 秒。
+
