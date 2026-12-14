@@ -1,8 +1,9 @@
 """MiniVec index package.
 
-Milestone M3 registers the brute-force :class:`~minivec.index.flat.FlatIndex`
-and the graph based :class:`~minivec.index.hnsw.HNSWIndex`.  The inverted-file
-product quantisation index joins the registry in M4.
+The registry knows three index types: the brute-force
+:class:`~minivec.index.flat.FlatIndex`, the graph based
+:class:`~minivec.index.hnsw.HNSWIndex` and the inverted-file product
+quantisation :class:`~minivec.index.ivfpq.IVFPQIndex`.
 """
 
 from __future__ import annotations
@@ -10,11 +11,13 @@ from __future__ import annotations
 from .base import BaseIndex
 from .flat import FlatIndex
 from .hnsw import HNSWIndex
+from .ivfpq import IVFPQIndex
 
 __all__ = [
     "BaseIndex",
     "FlatIndex",
     "HNSWIndex",
+    "IVFPQIndex",
     "index_class",
     "create_index",
     "INDEX_REGISTRY",
@@ -24,6 +27,7 @@ __all__ = [
 INDEX_REGISTRY: dict[str, type[BaseIndex]] = {
     "flat": FlatIndex,
     "hnsw": HNSWIndex,
+    "ivfpq": IVFPQIndex,
 }
 
 

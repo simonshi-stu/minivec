@@ -24,6 +24,7 @@ import numpy as np
 from .filter import compile_filter, validate_filter
 from .index import create_index
 from .index.base import BaseIndex
+from .index.flat import FlatIndex
 
 __all__ = ["Collection", "Hit", "NAME_PATTERN", "validate_collection_name"]
 
@@ -126,6 +127,13 @@ class Collection:
         self.index_type: str = index_type
         self._index_params: dict[str, Any] = copy.deepcopy(params)
         self.path: Path | None = Path(path) if path is not None else None
+
+        # IVF-PQ indexes have to be trained before they can hold vectors.
+        # Until then every record lives in a brute-force buffer which answers
+        # queries exactly; :meth:`train` migrates the buffer into the index.
+        self._buffer: FlatIndex | None = None
+        if index_type == "ivfpq":
+            self._buffer = FlatIndex(self.dim, self.metric)
 
         self._str_to_int: dict[str, int] = {}
         self._int_to_str: dict[int, str] = {}
@@ -273,6 +281,20 @@ class Collection:
     # ------------------------------------------------------------------
     # internal id allocation
     # ------------------------------------------------------------------
+    def _target_index(self) -> BaseIndex:
+        """Return the index that currently stores the records.
+
+        For an IVF-PQ collection that has not been trained yet this is the
+        internal brute-force buffer; otherwise it is the collection's own
+        index.
+
+        Returns:
+            The :class:`~minivec.index.base.BaseIndex` holding the vectors.
+        """
+        if self._buffer is not None:
+            return self._buffer
+        return self._index
+
     def _next_internal_id(self) -> int:
         """Allocate the next internal id.
 
@@ -515,7 +537,7 @@ class Collection:
         if filter:
             allowed = self._allowed_ids(filter)
 
-        ids_arr, dists_arr = self._index.search(
+        ids_arr, dists_arr = self._target_index().search(
             Q, k, allowed=allowed, **search_params
         )
         m = int(ids_arr.shape[0])
@@ -557,7 +579,7 @@ class Collection:
             ValueError: If the filter is syntactically invalid.
         """
         if filter is None:
-            return len(self._index)
+            return len(self._target_index())
         return len(self._allowed_ids(filter))
 
     # ------------------------------------------------------------------
@@ -569,18 +591,107 @@ class Collection:
         Only IVF-PQ needs training; for every other index type this is a
         no-op.
 
+        Records written before training live in an internal brute-force buffer
+        which answers queries exactly; they are migrated into the IVF-PQ index
+        as soon as the training finishes.  Records written afterwards go
+        straight into the trained index.
+
         Args:
             sample: Optional training sample of shape ``(n, dim)``.  When
                 ``None`` the vectors already stored in the collection are used.
 
         Raises:
-            RuntimeError: If the index cannot be trained on the sample.
+            ValueError: If the sample is malformed or too small for the
+                configured index parameters.
         """
         if self.index_type != "ivfpq":
             return None
-        raise NotImplementedError(
-            "IVF-PQ training is provided in milestone M4"
+
+        if sample is None:
+            sample_arr = self._training_sample()
+        else:
+            sample_arr = self._normalise_sample(sample)
+
+        index = self._index
+        if bool(getattr(index, "is_trained", False)):
+            # Retraining replaces the quantisers, so build a fresh index and
+            # replay the current records into it.
+            fresh = create_index(
+                "ivfpq", self.dim, self.metric, **self._index_params
+            )
+            fresh.train(sample_arr)
+            self._index = fresh
+            self._buffer = None
+            self._migrate_records(fresh)
+            return None
+
+        index.train(sample_arr)
+        buffer = self._buffer
+        self._buffer = None
+        if buffer is not None and len(buffer) > 0:
+            state = buffer.state_dict()
+            index.add(state["vectors"], state["ids"])
+        return None
+
+    def _training_sample(self) -> np.ndarray:
+        """Collect the stored vectors as a training sample.
+
+        Returns:
+            A ``float32`` array of shape ``(count, dim)`` ordered by internal
+            id.
+        """
+        if not self._vectors:
+            return np.empty((0, self.dim), dtype=np.float32)
+        ids = sorted(self._vectors)
+        return np.ascontiguousarray(
+            np.stack([self._vectors[i] for i in ids]), dtype=np.float32
         )
+
+    def _normalise_sample(self, sample: np.ndarray) -> np.ndarray:
+        """Validate a user supplied training sample.
+
+        Args:
+            sample: Array-like of shape ``(n, dim)``.
+
+        Returns:
+            A contiguous ``float32`` array of shape ``(n, dim)``.
+
+        Raises:
+            ValueError: If the sample is not a numeric matrix of the right
+                dimensionality.
+        """
+        arr = np.asarray(sample)
+        if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.number):
+            raise ValueError(f"sample must be numeric, got dtype {arr.dtype}")
+        if arr.ndim == 1:
+            if arr.shape[0] != self.dim:
+                raise ValueError(
+                    f"expected sample with dimension {self.dim}, got {arr.shape[0]}"
+                )
+            arr = arr.reshape(1, self.dim)
+        if arr.ndim != 2:
+            raise ValueError(
+                f"sample must have shape (n, {self.dim}), got {arr.shape}"
+            )
+        if arr.shape[1] != self.dim:
+            raise ValueError(
+                f"expected sample with dimension {self.dim}, got {arr.shape[1]}"
+            )
+        return np.ascontiguousarray(arr, dtype=np.float32)
+
+    def _migrate_records(self, index: BaseIndex) -> None:
+        """Insert every stored record into ``index``.
+
+        Args:
+            index: A freshly created, already trained index.
+        """
+        if not self._vectors:
+            return
+        ids = sorted(self._vectors)
+        vectors = np.ascontiguousarray(
+            np.stack([self._vectors[i] for i in ids]), dtype=np.float32
+        )
+        index.add(vectors, np.asarray(ids, dtype=np.int64))
 
     def flush(self) -> None:
         """Persist the collection (snapshot) and reset the write-ahead log.
@@ -717,7 +828,7 @@ class Collection:
         internal = np.array(
             [self._next_internal_id() for _ in range(n)], dtype=np.int64
         )
-        self._index.add(vectors, internal)
+        self._target_index().add(vectors, internal)
         for offset, id_ in enumerate(id_list):
             iid = int(internal[offset])
             metadata = md_list[offset]
@@ -745,14 +856,15 @@ class Collection:
                 copy.deepcopy(metadata) if metadata is not None else None
             )
             existing = self._str_to_int.get(id_)
+            target = self._target_index()
             if existing is None:
                 iid = self._next_internal_id()
                 self._str_to_int[id_] = iid
                 self._int_to_str[iid] = id_
             else:
                 iid = existing
-                self._index.remove(np.array([iid], dtype=np.int64))
-            self._index.add(
+                target.remove(np.array([iid], dtype=np.int64))
+            target.add(
                 vector.reshape(1, self.dim), np.array([iid], dtype=np.int64)
             )
             self._metadata[iid] = stored
@@ -794,7 +906,7 @@ class Collection:
         )
         if not targets:
             return 0
-        self._index.remove(np.array(targets, dtype=np.int64))
+        self._target_index().remove(np.array(targets, dtype=np.int64))
         for iid in targets:
             id_ = self._int_to_str.pop(iid, None)
             if id_ is not None:
