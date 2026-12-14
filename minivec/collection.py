@@ -1,0 +1,828 @@
+"""Collections: string ids, metadata, CRUD and filtered search.
+
+A :class:`Collection` owns one index (which only ever sees ``int64`` internal
+ids and ``float32`` vectors) plus the mapping between user visible string ids,
+internal ids and metadata dictionaries.  Filtering is resolved here: the set of
+allowed internal ids is computed by scanning metadata and handed to the index.
+
+Every mutation goes through :meth:`Collection._apply`, so the live write path
+and the WAL replay path behave identically.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .filter import compile_filter, validate_filter
+from .index import create_index
+from .index.base import BaseIndex
+
+__all__ = ["Collection", "Hit", "NAME_PATTERN", "validate_collection_name"]
+
+#: Allowed collection names: ASCII letters, digits, underscore and hyphen.
+NAME_PATTERN: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def validate_collection_name(name: str) -> str:
+    """Validate a collection name.
+
+    Args:
+        name: Candidate name.
+
+    Returns:
+        The validated name.
+
+    Raises:
+        ValueError: If ``name`` is not a string matching
+            ``^[A-Za-z0-9_-]{1,64}$``.
+    """
+    if not isinstance(name, str):
+        raise ValueError(
+            f"collection name must be a string, got {type(name).__name__}"
+        )
+    if NAME_PATTERN.fullmatch(name) is None:
+        raise ValueError(
+            f"invalid collection name {name!r}: must match "
+            "^[A-Za-z0-9_-]{1,64}$"
+        )
+    return name
+
+
+@dataclass(frozen=True)
+class Hit:
+    """A single record returned by :meth:`Collection.get` or ``query``.
+
+    Attributes:
+        id: User visible string id.
+        distance: Distance to the query (``0.0`` for :meth:`Collection.get`).
+        metadata: Copy of the metadata dictionary, or ``None`` when the record
+            was stored without metadata.
+        vector: Copy of the stored vector when vectors were requested,
+            otherwise ``None``.
+    """
+
+    id: str
+    distance: float
+    metadata: dict | None
+    vector: np.ndarray | None = None
+
+
+class Collection:
+    """A named collection of vectors with string ids and metadata.
+
+    Args:
+        name: Collection name, ``^[A-Za-z0-9_-]{1,64}$``.
+        dim: Vector dimensionality.
+        metric: Distance metric (``"l2"``, ``"ip"`` or ``"cosine"``).
+        index_type: One of ``"flat"``, ``"hnsw"``, ``"ivfpq"``.
+        index_params: Extra keyword arguments forwarded to the index.
+        path: Optional directory used for persistence.  ``None`` means the
+            collection lives purely in memory and never touches the disk.
+
+    Raises:
+        ValueError: If any constructor argument is invalid.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        dim: int,
+        metric: str = "l2",
+        index_type: str = "flat",
+        index_params: dict | None = None,
+        path: str | Path | None = None,
+    ) -> None:
+        self.name: str = validate_collection_name(name)
+        if isinstance(dim, bool) or not isinstance(dim, (int, np.integer)):
+            raise ValueError(f"dim must be an integer, got {dim!r}")
+        if int(dim) <= 0:
+            raise ValueError(f"dim must be positive, got {dim}")
+        if index_params is not None and not isinstance(index_params, Mapping):
+            raise ValueError(
+                f"index_params must be a dict or None, "
+                f"got {type(index_params).__name__}"
+            )
+        params: dict[str, Any] = dict(index_params) if index_params else {}
+        if not isinstance(index_type, str):
+            raise ValueError(f"unknown index type: {index_type!r}")
+        try:
+            index = create_index(index_type, int(dim), metric, **params)
+        except TypeError as exc:
+            raise ValueError(
+                f"invalid index_params for index type {index_type!r}: {exc}"
+            ) from exc
+
+        self._index: BaseIndex = index
+        self.dim: int = index.dim
+        self.metric: str = index.metric
+        self.index_type: str = index_type
+        self._index_params: dict[str, Any] = copy.deepcopy(params)
+        self.path: Path | None = Path(path) if path is not None else None
+
+        self._str_to_int: dict[str, int] = {}
+        self._int_to_str: dict[int, str] = {}
+        self._metadata: dict[int, dict | None] = {}
+        self._vectors: dict[int, np.ndarray] = {}
+        self._next_id: int = 0
+
+    # ------------------------------------------------------------------
+    # identification
+    # ------------------------------------------------------------------
+    def __repr__(self) -> str:
+        """Return a readable representation."""
+        return (
+            f"Collection(name={self.name!r}, dim={self.dim}, "
+            f"metric={self.metric!r}, index_type={self.index_type!r}, "
+            f"count={self.count()})"
+        )
+
+    # ------------------------------------------------------------------
+    # validation helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _check_id_list(ids: object, what: str = "ids") -> list[str]:
+        """Validate a sequence of string ids.
+
+        Args:
+            ids: Candidate sequence of ids.
+            what: Name used in error messages.
+
+        Returns:
+            The ids as a list of ``str``.
+
+        Raises:
+            ValueError: If ``ids`` is a bare string or contains non-strings.
+        """
+        if isinstance(ids, (str, bytes)) or not isinstance(ids, Iterable):
+            raise ValueError(f"{what} must be a sequence of strings")
+        id_list = list(ids)
+        for id_ in id_list:
+            if not isinstance(id_, str):
+                raise ValueError(
+                    f"{what} must contain strings, got {type(id_).__name__}"
+                )
+        return id_list
+
+    @staticmethod
+    def _check_metadata(metadata: object) -> dict | None:
+        """Validate and deep copy a metadata dictionary.
+
+        Args:
+            metadata: Metadata to validate (``None`` is allowed).
+
+        Returns:
+            A deep copy of the metadata, or ``None``.
+
+        Raises:
+            ValueError: If the metadata is not a ``dict`` or cannot be
+                serialised to JSON.
+        """
+        if metadata is None:
+            return None
+        if not isinstance(metadata, dict):
+            raise ValueError(
+                f"metadata must be a dict or None, got {type(metadata).__name__}"
+            )
+        try:
+            json.dumps(metadata)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"metadata is not JSON serialisable: {exc}") from exc
+        return copy.deepcopy(metadata)
+
+    def _prepare_batch(
+        self,
+        ids: object,
+        vectors: object,
+        metadatas: object,
+    ) -> tuple[list[str], np.ndarray, list[dict | None]]:
+        """Validate a batch of records before writing.
+
+        Args:
+            ids: Sequence of string ids.
+            vectors: Array-like of shape ``(n, dim)``; a single ``(dim,)``
+                vector is accepted when exactly one id is given.
+            metadatas: Sequence of metadata dicts (or ``None``) or ``None``.
+
+        Returns:
+            A tuple ``(ids, vectors, metadatas)`` with ``vectors`` a
+            ``float32`` array of shape ``(n, dim)`` and ``metadatas`` deep
+            copied.
+
+        Raises:
+            ValueError: If any argument is invalid or the lengths disagree.
+        """
+        id_list = self._check_id_list(ids)
+        n = len(id_list)
+
+        vec = np.asarray(vectors)
+        if vec.dtype != np.float32:
+            if not (
+                np.issubdtype(vec.dtype, np.floating)
+                or np.issubdtype(vec.dtype, np.integer)
+            ):
+                raise ValueError(
+                    f"vectors must be numeric, got dtype {vec.dtype}"
+                )
+        if vec.ndim == 1:
+            if vec.size == 0:
+                vec = vec.reshape(0, self.dim)
+            elif vec.shape[0] == self.dim and n == 1:
+                vec = vec.reshape(1, self.dim)
+            else:
+                raise ValueError(
+                    f"expected vectors with shape (n, {self.dim}), "
+                    f"got {vec.shape} for {n} ids"
+                )
+        if vec.ndim != 2:
+            raise ValueError(
+                f"vectors must have shape (n, {self.dim}), got {vec.shape}"
+            )
+        if vec.shape[1] != self.dim:
+            raise ValueError(
+                f"expected vectors with dimension {self.dim}, got {vec.shape[1]}"
+            )
+        if vec.shape[0] != n:
+            raise ValueError(
+                f"ids length {n} does not match vectors length {vec.shape[0]}"
+            )
+        vec = np.array(vec, dtype=np.float32, copy=True).reshape(n, self.dim)
+
+        if metadatas is None:
+            md_list: list[dict | None] = [None] * n
+        else:
+            if isinstance(metadatas, (str, bytes, Mapping)) or not isinstance(
+                metadatas, Iterable
+            ):
+                raise ValueError("metadatas must be a sequence of dicts or None")
+            raw = list(metadatas)
+            if len(raw) != n:
+                raise ValueError(
+                    f"metadatas length {len(raw)} does not match ids length {n}"
+                )
+            md_list = [self._check_metadata(md) for md in raw]
+        return id_list, vec, md_list
+
+    # ------------------------------------------------------------------
+    # internal id allocation
+    # ------------------------------------------------------------------
+    def _next_internal_id(self) -> int:
+        """Allocate the next internal id.
+
+        Internal ids are monotonically increasing and never reused after a
+        deletion, so a re-added string id becomes a brand new record.
+
+        Returns:
+            A fresh ``int`` internal id.
+        """
+        internal = self._next_id
+        self._next_id += 1
+        return internal
+
+    # ------------------------------------------------------------------
+    # write path
+    # ------------------------------------------------------------------
+    def _log_operation(self, op: dict) -> None:
+        """Persist an operation before it is applied to memory.
+
+        Pure in-memory collections (``path=None``) have nothing to log, so this
+        is a no-op.  Persistence (write-ahead log) is wired in at milestone M5.
+
+        Args:
+            op: Operation dictionary, see :meth:`_apply`.
+        """
+        return None
+
+    def add(
+        self,
+        ids: list[str],
+        vectors: np.ndarray,
+        metadatas: list[dict | None] | None = None,
+    ) -> None:
+        """Insert new records.
+
+        The batch is atomic: if any id already exists or is duplicated inside
+        the batch, a ``ValueError`` is raised and nothing is inserted.
+
+        Args:
+            ids: String ids of the new records.
+            vectors: Array of shape ``(n, dim)`` (``float32``).
+            metadatas: Optional per-record metadata dictionaries.
+
+        Raises:
+            ValueError: If the arguments are invalid or an id already exists.
+        """
+        id_list, vec, md_list = self._prepare_batch(ids, vectors, metadatas)
+        if not id_list:
+            return
+        seen: set[str] = set()
+        for id_ in id_list:
+            if id_ in self._str_to_int or id_ in seen:
+                raise ValueError(f"id already exists: {id_!r}")
+            seen.add(id_)
+        op = {"op": "add", "ids": id_list, "vectors": vec, "metadatas": md_list}
+        self._log_operation(op)
+        self._apply(op)
+
+    def upsert(
+        self,
+        ids: list[str],
+        vectors: np.ndarray,
+        metadatas: list[dict | None] | None = None,
+    ) -> None:
+        """Insert new records and replace existing ones.
+
+        Existing ids keep their internal id, their vector and metadata are
+        replaced.
+
+        Args:
+            ids: String ids.
+            vectors: Array of shape ``(n, dim)`` (``float32``).
+            metadatas: Optional per-record metadata dictionaries.
+
+        Raises:
+            ValueError: If the arguments are invalid.
+        """
+        id_list, vec, md_list = self._prepare_batch(ids, vectors, metadatas)
+        if not id_list:
+            return
+        op = {
+            "op": "upsert",
+            "ids": id_list,
+            "vectors": vec,
+            "metadatas": md_list,
+        }
+        self._log_operation(op)
+        self._apply(op)
+
+    def delete(
+        self,
+        ids: list[str] | None = None,
+        filter: dict | None = None,
+    ) -> int:
+        """Delete records by id or by metadata filter.
+
+        Exactly one of ``ids`` and ``filter`` must be given.
+
+        Args:
+            ids: String ids to delete; unknown ids are ignored.
+            filter: Metadata filter expression selecting the records to delete.
+
+        Returns:
+            The number of records that were deleted.
+
+        Raises:
+            ValueError: If both or neither argument is given, or the filter is
+                syntactically invalid.
+        """
+        if (ids is None) == (filter is None):
+            raise ValueError("exactly one of 'ids' or 'filter' must be given")
+        if ids is not None:
+            id_list = self._check_id_list(ids)
+            distinct = set(id_list)
+            count = sum(1 for id_ in distinct if id_ in self._str_to_int)
+            op: dict[str, Any] = {"op": "delete", "ids": id_list}
+        else:
+            validate_filter(filter)
+            count = len(self._allowed_ids(filter))
+            op = {"op": "delete", "filter": copy.deepcopy(filter)}
+        self._log_operation(op)
+        self._apply(op)
+        return count
+
+    # ------------------------------------------------------------------
+    # read path
+    # ------------------------------------------------------------------
+    def get(
+        self,
+        ids: list[str],
+        include_vectors: bool = False,
+    ) -> list[Hit | None]:
+        """Fetch records by id.
+
+        Args:
+            ids: String ids to look up.
+            include_vectors: Also return the stored vector.
+
+        Returns:
+            A list with one entry per requested id; ``None`` where the id does
+            not exist.  ``distance`` is ``0.0`` for all returned hits.
+
+        Raises:
+            ValueError: If ``ids`` is not a sequence of strings.
+        """
+        id_list = self._check_id_list(ids)
+        out: list[Hit | None] = []
+        for id_ in id_list:
+            internal = self._str_to_int.get(id_)
+            if internal is None:
+                out.append(None)
+                continue
+            out.append(
+                Hit(
+                    id=id_,
+                    distance=0.0,
+                    metadata=self._export_metadata(internal),
+                    vector=(
+                        self._vectors[internal].copy()
+                        if include_vectors and internal in self._vectors
+                        else None
+                    ),
+                )
+            )
+        return out
+
+    def _export_metadata(self, internal: int) -> dict | None:
+        """Return a deep copy of the metadata of an internal record.
+
+        Args:
+            internal: Internal id.
+
+        Returns:
+            A copy of the metadata dict, or ``None`` when the record has none.
+        """
+        metadata = self._metadata.get(internal)
+        if metadata is None:
+            return None
+        return copy.deepcopy(metadata)
+
+    def query(
+        self,
+        vectors: np.ndarray,
+        k: int = 10,
+        filter: dict | None = None,
+        include_vectors: bool = False,
+        **search_params: Any,
+    ) -> list[list[Hit]]:
+        """Search for the nearest neighbours of one or more query vectors.
+
+        Args:
+            vectors: A single query of shape ``(dim,)`` or a batch of shape
+                ``(m, dim)``.
+            k: Maximum number of results per query.
+            filter: Optional metadata filter expression.
+            include_vectors: Also return the stored vectors.
+            **search_params: Index specific search parameters, forwarded
+                unchanged to :meth:`~minivec.index.base.BaseIndex.search`
+                (``ef`` for HNSW, ``nprobe`` / ``rerank`` for IVF-PQ).
+
+        Returns:
+            A list with one list of :class:`Hit` per query.  When fewer than
+            ``k`` records match, the inner list is simply shorter.
+
+        Raises:
+            ValueError: If the queries, ``k`` or the filter are invalid.
+        """
+        if isinstance(k, bool) or not isinstance(k, (int, np.integer)):
+            raise ValueError(f"k must be an integer, got {k!r}")
+        k = int(k)
+        if k < 0:
+            raise ValueError(f"k must be non-negative, got {k}")
+
+        Q = np.asarray(vectors)
+        if Q.dtype != np.float32:
+            if not (
+                np.issubdtype(Q.dtype, np.floating)
+                or np.issubdtype(Q.dtype, np.integer)
+            ):
+                raise ValueError(f"queries must be numeric, got dtype {Q.dtype}")
+        if Q.size == 0:
+            return []
+        if Q.ndim == 1:
+            if Q.shape[0] != self.dim:
+                raise ValueError(
+                    f"expected queries with dimension {self.dim}, got {Q.shape[0]}"
+                )
+            Q = Q.reshape(1, self.dim)
+        if Q.ndim != 2:
+            raise ValueError(
+                f"queries must have shape (m, {self.dim}), got {Q.shape}"
+            )
+        if Q.shape[1] != self.dim:
+            raise ValueError(
+                f"expected queries with dimension {self.dim}, got {Q.shape[1]}"
+            )
+        Q = np.ascontiguousarray(Q, dtype=np.float32)
+
+        allowed: set[int] | None = None
+        if filter:
+            allowed = self._allowed_ids(filter)
+
+        ids_arr, dists_arr = self._index.search(
+            Q, k, allowed=allowed, **search_params
+        )
+        m = int(ids_arr.shape[0])
+        results: list[list[Hit]] = []
+        for row in range(m):
+            hits: list[Hit] = []
+            for col in range(ids_arr.shape[1]):
+                internal = int(ids_arr[row, col])
+                if internal < 0:
+                    continue
+                id_ = self._int_to_str.get(internal)
+                if id_ is None:
+                    continue
+                hits.append(
+                    Hit(
+                        id=id_,
+                        distance=float(dists_arr[row, col]),
+                        metadata=self._export_metadata(internal),
+                        vector=(
+                            self._vectors[internal].copy()
+                            if include_vectors and internal in self._vectors
+                            else None
+                        ),
+                    )
+                )
+            results.append(hits)
+        return results
+
+    def count(self, filter: dict | None = None) -> int:
+        """Count records, optionally restricted by a metadata filter.
+
+        Args:
+            filter: Optional metadata filter expression.
+
+        Returns:
+            The number of matching records.
+
+        Raises:
+            ValueError: If the filter is syntactically invalid.
+        """
+        if filter is None:
+            return len(self._index)
+        return len(self._allowed_ids(filter))
+
+    # ------------------------------------------------------------------
+    # training / persistence
+    # ------------------------------------------------------------------
+    def train(self, sample: np.ndarray | None = None) -> None:
+        """Train the index on sample data.
+
+        Only IVF-PQ needs training; for every other index type this is a
+        no-op.
+
+        Args:
+            sample: Optional training sample of shape ``(n, dim)``.  When
+                ``None`` the vectors already stored in the collection are used.
+
+        Raises:
+            RuntimeError: If the index cannot be trained on the sample.
+        """
+        if self.index_type != "ivfpq":
+            return None
+        raise NotImplementedError(
+            "IVF-PQ training is provided in milestone M4"
+        )
+
+    def flush(self) -> None:
+        """Persist the collection (snapshot) and reset the write-ahead log.
+
+        Pure in-memory collections have nothing to persist, so this is a no-op
+        for them.  Snapshot and WAL handling for on-disk collections are wired
+        in at milestone M5.
+        """
+
+    def close(self) -> None:
+        """Flush the collection and release any file handles."""
+        self.flush()
+
+    @classmethod
+    def open(cls, path: str | Path) -> "Collection":
+        """Reopen a persisted collection from a directory.
+
+        Args:
+            path: Directory previously used as the collection's ``path``.
+
+        Returns:
+            The restored :class:`Collection`.
+
+        Raises:
+            FileNotFoundError: If the directory has no collection configuration.
+            NotImplementedError: Until persistence lands in milestone M5.
+        """
+        raise NotImplementedError("collection persistence is provided in M5")
+
+    # ------------------------------------------------------------------
+    # filtering helpers
+    # ------------------------------------------------------------------
+    def _allowed_ids(self, filter: dict) -> set[int]:
+        """Return the internal ids whose metadata matches ``filter``.
+
+        Records stored without metadata are matched as if their metadata were
+        the empty dictionary.
+
+        Args:
+            filter: Metadata filter expression (``None`` matches everything).
+
+        Returns:
+            The set of matching internal ids.
+
+        Raises:
+            ValueError: If the filter is syntactically invalid.
+        """
+        if filter is None:
+            return set(self._metadata)
+        predicate = compile_filter(filter)
+        allowed: set[int] = set()
+        for internal, metadata in self._metadata.items():
+            doc = metadata if metadata is not None else {}
+            if predicate(doc):
+                allowed.add(internal)
+        return allowed
+
+    # ------------------------------------------------------------------
+    # state transitions
+    # ------------------------------------------------------------------
+    def _apply(self, op: dict) -> None:
+        """Apply one operation to the in-memory state.
+
+        Both the normal write path and (from M5 on) WAL replay go through this
+        method, which guarantees that the two paths behave identically.
+
+        Args:
+            op: Operation dictionary.  Supported shapes::
+
+                {"op": "add", "ids": [...], "vectors": (n, dim), "metadatas": [...]}
+                {"op": "upsert", "ids": [...], "vectors": (n, dim), "metadatas": [...]}
+                {"op": "delete", "ids": [...]}
+                {"op": "delete", "filter": {...}}
+
+        Raises:
+            ValueError: If the operation is malformed.
+        """
+        if not isinstance(op, Mapping):
+            raise ValueError(f"operation must be a dict, got {type(op).__name__}")
+        kind = op.get("op")
+        if kind == "add":
+            self._apply_add(op)
+        elif kind == "upsert":
+            self._apply_upsert(op)
+        elif kind == "delete":
+            self._apply_delete(op)
+        else:
+            raise ValueError(f"unknown operation: {kind!r}")
+
+    def _op_records(
+        self, op: Mapping
+    ) -> tuple[list[str], np.ndarray, list[dict | None]]:
+        """Normalise the payload of an ``add`` / ``upsert`` operation.
+
+        Args:
+            op: Operation dictionary.
+
+        Returns:
+            A tuple ``(ids, vectors, metadatas)``.
+
+        Raises:
+            ValueError: If the payload is inconsistent.
+        """
+        id_list = [str(i) for i in op["ids"]]
+        n = len(id_list)
+        vectors = np.asarray(op["vectors"], dtype=np.float32)
+        if n == 0:
+            vectors = np.empty((0, self.dim), dtype=np.float32)
+        else:
+            vectors = vectors.reshape(n, self.dim)
+        metadatas = op.get("metadatas")
+        if metadatas is None:
+            md_list: list[dict | None] = [None] * n
+        else:
+            md_list = list(metadatas)
+        return id_list, vectors, md_list
+
+    def _apply_add(self, op: Mapping) -> None:
+        """Insert a batch of brand new records.
+
+        Args:
+            op: ``{"op": "add", ...}`` operation dictionary.
+
+        Raises:
+            ValueError: If an id already exists or the payload is invalid.
+        """
+        id_list, vectors, md_list = self._op_records(op)
+        n = len(id_list)
+        if n == 0:
+            return
+        for id_ in id_list:
+            if id_ in self._str_to_int:
+                raise ValueError(f"id already exists: {id_!r}")
+        internal = np.array(
+            [self._next_internal_id() for _ in range(n)], dtype=np.int64
+        )
+        self._index.add(vectors, internal)
+        for offset, id_ in enumerate(id_list):
+            iid = int(internal[offset])
+            metadata = md_list[offset]
+            self._str_to_int[id_] = iid
+            self._int_to_str[iid] = id_
+            self._metadata[iid] = (
+                copy.deepcopy(metadata) if metadata is not None else None
+            )
+            self._vectors[iid] = vectors[offset].copy()
+
+    def _apply_upsert(self, op: Mapping) -> None:
+        """Insert or replace records one by one.
+
+        Args:
+            op: ``{"op": "upsert", ...}`` operation dictionary.
+
+        Raises:
+            ValueError: If the payload is invalid.
+        """
+        id_list, vectors, md_list = self._op_records(op)
+        for offset, id_ in enumerate(id_list):
+            vector = vectors[offset].copy()
+            metadata = md_list[offset]
+            stored = (
+                copy.deepcopy(metadata) if metadata is not None else None
+            )
+            existing = self._str_to_int.get(id_)
+            if existing is None:
+                iid = self._next_internal_id()
+                self._str_to_int[id_] = iid
+                self._int_to_str[iid] = id_
+            else:
+                iid = existing
+                self._index.remove(np.array([iid], dtype=np.int64))
+            self._index.add(
+                vector.reshape(1, self.dim), np.array([iid], dtype=np.int64)
+            )
+            self._metadata[iid] = stored
+            self._vectors[iid] = vector
+
+    def _apply_delete(self, op: Mapping) -> None:
+        """Delete records selected by id or by metadata filter.
+
+        Args:
+            op: ``{"op": "delete", ...}`` operation dictionary.
+
+        Raises:
+            ValueError: If neither ``ids`` nor ``filter`` is present.
+        """
+        filter_ = op.get("filter")
+        if filter_ is not None:
+            targets = self._allowed_ids(filter_)
+        elif op.get("ids") is not None:
+            targets = {
+                self._str_to_int[id_]
+                for id_ in op["ids"]
+                if id_ in self._str_to_int
+            }
+        else:
+            raise ValueError("delete operation needs 'ids' or 'filter'")
+        self._delete_internal(targets)
+
+    def _delete_internal(self, internal_ids: Iterable[int]) -> int:
+        """Remove records by internal id.
+
+        Args:
+            internal_ids: Internal ids to drop; unknown ids are ignored.
+
+        Returns:
+            The number of records actually removed.
+        """
+        targets = sorted(
+            {int(i) for i in internal_ids if int(i) in self._int_to_str}
+        )
+        if not targets:
+            return 0
+        self._index.remove(np.array(targets, dtype=np.int64))
+        for iid in targets:
+            id_ = self._int_to_str.pop(iid, None)
+            if id_ is not None:
+                self._str_to_int.pop(id_, None)
+            self._metadata.pop(iid, None)
+            self._vectors.pop(iid, None)
+        return len(targets)
+
+    # ------------------------------------------------------------------
+    # introspection
+    # ------------------------------------------------------------------
+    def info(self) -> dict:
+        """Return a summary of the collection.
+
+        Returns:
+            A dictionary with the keys ``name``, ``dim``, ``metric``,
+            ``index_type``, ``index_params`` and ``count``.
+        """
+        return {
+            "name": self.name,
+            "dim": self.dim,
+            "metric": self.metric,
+            "index_type": self.index_type,
+            "index_params": copy.deepcopy(self._index_params),
+            "count": self.count(),
+        }
+
+    @property
+    def index(self) -> BaseIndex:
+        """Return the underlying :class:`~minivec.index.base.BaseIndex`."""
+        return self._index
